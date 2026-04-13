@@ -1,0 +1,36 @@
+# Arduino
+*.hex
+*.bin
+*.elf
+*.eep
+*.map
+*.lst
+*.sym
+*.d
+*.o
+*.a
+build/
+dist/
+
+# Node / frontend tooling
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# IDEs
+.vscode/
+.idea/
+*.code-workspace
+
+# Arduino IDE / CLI metadata
+*.ino.cpp
+*.ino.cpp.d
+.arduinoIDE/
+.arduino15/
+
+# OS files
+.DS_Store
+Thumbs.db
+Desktop.ini
