@@ -2,24 +2,50 @@
 #include <stdlib.h>
 #include <string.h>
 
-const uint8_t INPUT_COUNT = 10;
-const uint8_t INPUT_PINS[INPUT_COUNT] = {2, 3, 4, 5, 6, 7, 8, 9, 10, 12};
-const uint8_t CLOCK_PIN = 13;
+// =====================================================
+// PIN CONFIGURATION
+// =====================================================
+const uint8_t STATE_PIN_COUNT = 10;
+const uint8_t STATE_PINS[STATE_PIN_COUNT] = {2, 3, 4, 5, 6, 7, 8, 9, 10, 12};
+const uint8_t PULSE_PIN = 11;        // Dedicated pulse output
+const uint8_t CLOCK_PIN = 13;        // Clock generator
+
 const uint32_t DEFAULT_CLOCK_INTERVAL_MS = 500;
 const uint16_t SERIAL_BUFFER_LENGTH = 64;
+const uint16_t DEFAULT_PULSE_DURATION_US = 100;
 
-int pins[INPUT_COUNT];
-int state[INPUT_COUNT];
+// =====================================================
+// STATE ARRAYS
+// =====================================================
+int pins[STATE_PIN_COUNT];
+int state[STATE_PIN_COUNT];          // Persistent state: HIGH or LOW
 
+// =====================================================
+// SERIAL CONTROL
+// =====================================================
 char serialBuffer[SERIAL_BUFFER_LENGTH];
 uint8_t serialIndex = 0;
 bool serialOverflow = false;
 
+// =====================================================
+// CLOCK STATE (non-blocking)
+// =====================================================
 bool clockRunning = false;
 bool clockStateHigh = false;
 uint32_t clockIntervalMs = DEFAULT_CLOCK_INTERVAL_MS;
 uint32_t lastClockTransitionMs = 0;
 
+// =====================================================
+// PULSE STATE (non-blocking)
+// =====================================================
+bool pulseActive = false;
+uint32_t pulseStartMs = 0;
+uint16_t pulseDurationMs = 0;
+
+
+// =====================================================
+// FUNCTION DECLARATIONS
+// =====================================================
 void initializePins();
 void processSerial();
 void handleCommand(char *line);
@@ -27,28 +53,39 @@ bool tryHandleSet(char *line);
 bool tryHandleToggle(char *line);
 bool tryHandleClockCommand(char *line);
 bool tryHandlePulse(char *line);
+
 void handleSetCommand(int index, int value);
 void handleToggleCommand(int index);
 void handleClockStart();
 void handleClockStop();
 void handleClockInterval(uint32_t intervalMs);
-void handlePulseCommand(uint8_t pin, uint16_t durationUs);
+void handlePulseCommand();
 void updateClock();
-void setInputState(int index, int value, bool reportChange = true);
-bool isValidInputIndex(int index);
+void updatePulse();
+void updateOutputs();
+void setStatePin(int index, int value);
+
+bool isValidStateIndex(int index);
 bool tryParseInt(const char *value, long &result);
-bool pinBelongsToTrainer(uint8_t pin);
-int findIndexForPin(uint8_t pin);
-void reportInputState(int index);
-void reportAllInputStates();
+int findStateIndexForPin(uint8_t pin);
+
+void reportStateChange(int index);
+void reportAllStates();
 void reportClockState();
 void reportClockRunning();
+void reportPulseComplete();
 void sendError(const __FlashStringHelper *message);
+void sendDebugMessage(const __FlashStringHelper *message);
+
 
 void setup() {
   Serial.begin(115200);
+  delay(100);  // Give serial time to stabilize
+  
   initializePins();
-  reportAllInputStates();
+  
+  sendDebugMessage(F("IC_TRAINER_INITIALIZED"));
+  reportAllStates();
   reportClockState();
   reportClockRunning();
 }
@@ -56,18 +93,28 @@ void setup() {
 void loop() {
   processSerial();
   updateClock();
+  updatePulse();
 }
 
 void initializePins() {
-  for (uint8_t index = 0; index < INPUT_COUNT; index++) {
-    pins[index] = INPUT_PINS[index];
-    state[index] = HIGH;
-    pinMode(pins[index], OUTPUT);
-    digitalWrite(pins[index], HIGH);
+  // Initialize all 10 state pins
+  for (uint8_t i = 0; i < STATE_PIN_COUNT; i++) {
+    pins[i] = STATE_PINS[i];
+    state[i] = HIGH;  // Default: all pins HIGH
+    pinMode(pins[i], OUTPUT);
+    digitalWrite(pins[i], HIGH);
   }
 
+  // Initialize pulse pin (dedicated, single output)
+  pinMode(PULSE_PIN, OUTPUT);
+  digitalWrite(PULSE_PIN, HIGH);  // Idle state
+
+  // Initialize clock pin
   pinMode(CLOCK_PIN, OUTPUT);
-  digitalWrite(CLOCK_PIN, LOW);
+  digitalWrite(CLOCK_PIN, LOW);   // Start LOW
+  
+  // Reset pulse state
+  pulseActive = false;
 }
 
 void processSerial() {
@@ -153,7 +200,7 @@ bool tryHandleSet(char *line) {
     return true;
   }
 
-  if (!isValidInputIndex(static_cast<int>(indexValue)) || (stateValue != 0 && stateValue != 1)) {
+  if (!isValidStateIndex(static_cast<int>(indexValue)) || (stateValue != 0 && stateValue != 1)) {
     sendError(F("SET_OUT_OF_RANGE"));
     return true;
   }
@@ -168,7 +215,7 @@ bool tryHandleToggle(char *line) {
   }
 
   long indexValue = -1;
-  if (!tryParseInt(line + 7, indexValue) || !isValidInputIndex(static_cast<int>(indexValue))) {
+  if (!tryParseInt(line + 7, indexValue) || !isValidStateIndex(static_cast<int>(indexValue))) {
     sendError(F("BAD_TOGGLE_VALUE"));
     return true;
   }
@@ -203,58 +250,66 @@ bool tryHandleClockCommand(char *line) {
 }
 
 bool tryHandlePulse(char *line) {
-  if (strncmp(line, "PULSE:", 6) != 0) {
+  if (strcmp(line, "PULSE") != 0) {
     return false;
   }
 
-  char *pinText = line + 6;
-  char *durationText = strchr(pinText, ':');
-  if (durationText == nullptr) {
-    sendError(F("BAD_PULSE_FORMAT"));
-    return true;
-  }
-
-  *durationText = '\0';
-  durationText++;
-
-  long pinValue = -1;
-  long durationValue = -1;
-  if (!tryParseInt(pinText, pinValue) || !tryParseInt(durationText, durationValue)) {
-    sendError(F("BAD_PULSE_VALUE"));
-    return true;
-  }
-
-  if (pinValue < 0 || pinValue > 255 || durationValue < 1 || durationValue > 60000) {
-    sendError(F("PULSE_OUT_OF_RANGE"));
-    return true;
-  }
-
-  handlePulseCommand(static_cast<uint8_t>(pinValue), static_cast<uint16_t>(durationValue));
+  handlePulseCommand();
   return true;
 }
 
 void handleSetCommand(int index, int value) {
-  setInputState(index, value);
+  if (!isValidStateIndex(index)) {
+    return;
+  }
+  
+  int newValue = (value == 0) ? LOW : HIGH;
+  
+  // Only report if state actually changed
+  if (state[index] != newValue) {
+    sendDebugMessage(F("SET_COMMAND"));
+    setStatePin(index, newValue);
+    reportStateChange(index);
+  }
 }
 
 void handleToggleCommand(int index) {
-  int nextValue = state[index] == HIGH ? LOW : HIGH;
-  setInputState(index, nextValue);
+  if (!isValidStateIndex(index)) {
+    return;
+  }
+  
+  int nextValue = (state[index] == HIGH) ? LOW : HIGH;
+  
+  sendDebugMessage(F("TOGGLE_COMMAND"));
+  setStatePin(index, nextValue);
+  reportStateChange(index);
 }
 
 void handleClockStart() {
+  if (clockRunning) {
+    return;  // Already running
+  }
+  
   clockStateHigh = false;
   digitalWrite(CLOCK_PIN, LOW);
   clockRunning = true;
   lastClockTransitionMs = millis();
+  
+  sendDebugMessage(F("CLOCK_STARTED"));
   reportClockState();
   reportClockRunning();
 }
 
 void handleClockStop() {
+  if (!clockRunning) {
+    return;  // Already stopped
+  }
+  
   clockRunning = false;
   clockStateHigh = false;
   digitalWrite(CLOCK_PIN, LOW);
+  
+  sendDebugMessage(F("CLOCK_STOPPED"));
   reportClockState();
   reportClockRunning();
 }
@@ -262,43 +317,26 @@ void handleClockStop() {
 void handleClockInterval(uint32_t intervalMs) {
   clockIntervalMs = intervalMs;
   lastClockTransitionMs = millis();
+  
   Serial.print(F("CLK_INTERVAL:"));
   Serial.println(clockIntervalMs);
 }
 
-void handlePulseCommand(uint8_t pin, uint16_t durationUs) {
-  if (!pinBelongsToTrainer(pin)) {
-    sendError(F("INVALID_PULSE_PIN"));
+void handlePulseCommand() {
+  if (pulseActive) {
+    sendError(F("PULSE_ALREADY_ACTIVE"));
     return;
   }
 
-  if (pin == CLOCK_PIN && clockRunning) {
-    sendError(F("CLOCK_RUNNING"));
-    return;
-  }
-
-  digitalWrite(pin, LOW);
-
-  int inputIndex = findIndexForPin(pin);
-  if (inputIndex >= 0) {
-    state[inputIndex] = LOW;
-    reportInputState(inputIndex);
-  } else if (pin == CLOCK_PIN) {
-    clockStateHigh = false;
-    reportClockState();
-  }
-
-  delayMicroseconds(durationUs);
-
-  digitalWrite(pin, HIGH);
-
-  if (inputIndex >= 0) {
-    state[inputIndex] = HIGH;
-    reportInputState(inputIndex);
-  } else if (pin == CLOCK_PIN) {
-    clockStateHigh = true;
-    reportClockState();
-  }
+  // Start a non-blocking pulse
+  pulseActive = true;
+  pulseDurationMs = DEFAULT_PULSE_DURATION_US / 1000;  // Convert to ms
+  pulseStartMs = millis();
+  
+  // Immediately set pulse pin LOW
+  digitalWrite(PULSE_PIN, LOW);
+  
+  sendDebugMessage(F("PULSE_STARTED"));
 }
 
 void updateClock() {
@@ -315,21 +353,43 @@ void updateClock() {
   }
 }
 
-void setInputState(int index, int value, bool reportChange) {
-  if (!isValidInputIndex(index)) {
+void updatePulse() {
+  if (!pulseActive) {
     return;
   }
 
-  state[index] = value == 0 ? LOW : HIGH;
-  digitalWrite(pins[index], state[index]);
+  uint32_t now = millis();
+  uint32_t elapsed = now - pulseStartMs;
 
-  if (reportChange) {
-    reportInputState(index);
+  // Pulse duration has elapsed, return to HIGH
+  if (elapsed >= pulseDurationMs) {
+    pulseActive = false;
+    digitalWrite(PULSE_PIN, HIGH);
+    sendDebugMessage(F("PULSE_COMPLETE"));
+    reportPulseComplete();
   }
 }
 
-bool isValidInputIndex(int index) {
-  return index >= 0 && index < INPUT_COUNT;
+void updateOutputs() {
+  // Ensure all output pins reflect their stored state
+  // This is called implicitly by setStatePin, but could be called
+  // as a safety check if needed
+  for (uint8_t i = 0; i < STATE_PIN_COUNT; i++) {
+    digitalWrite(pins[i], state[i]);
+  }
+}
+
+void setStatePin(int index, int value) {
+  if (!isValidStateIndex(index)) {
+    return;
+  }
+
+  state[index] = (value == 0) ? LOW : HIGH;
+  digitalWrite(pins[index], state[index]);
+}
+
+bool isValidStateIndex(int index) {
+  return index >= 0 && index < STATE_PIN_COUNT;
 }
 
 bool tryParseInt(const char *value, long &result) {
@@ -342,40 +402,25 @@ bool tryParseInt(const char *value, long &result) {
   return endPtr != value && *endPtr == '\0';
 }
 
-bool pinBelongsToTrainer(uint8_t pin) {
-  if (pin == CLOCK_PIN) {
-    return true;
-  }
-
-  for (uint8_t index = 0; index < INPUT_COUNT; index++) {
-    if (INPUT_PINS[index] == pin) {
-      return true;
+int findStateIndexForPin(uint8_t pin) {
+  for (uint8_t i = 0; i < STATE_PIN_COUNT; i++) {
+    if (pins[i] == pin) {
+      return i;
     }
   }
-
-  return false;
-}
-
-int findIndexForPin(uint8_t pin) {
-  for (uint8_t index = 0; index < INPUT_COUNT; index++) {
-    if (pins[index] == pin) {
-      return index;
-    }
-  }
-
   return -1;
 }
 
-void reportInputState(int index) {
+void reportStateChange(int index) {
   Serial.print(F("STATE:"));
   Serial.print(index);
   Serial.print(':');
   Serial.println(state[index] == HIGH ? 1 : 0);
 }
 
-void reportAllInputStates() {
-  for (uint8_t index = 0; index < INPUT_COUNT; index++) {
-    reportInputState(index);
+void reportAllStates() {
+  for (uint8_t i = 0; i < STATE_PIN_COUNT; i++) {
+    reportStateChange(i);
   }
 }
 
@@ -389,7 +434,16 @@ void reportClockRunning() {
   Serial.println(clockRunning ? 1 : 0);
 }
 
+void reportPulseComplete() {
+  Serial.println(F("PULSE_DONE"));
+}
+
 void sendError(const __FlashStringHelper *message) {
   Serial.print(F("ERR:"));
+  Serial.println(message);
+}
+
+void sendDebugMessage(const __FlashStringHelper *message) {
+  Serial.print(F("DEBUG:"));
   Serial.println(message);
 }

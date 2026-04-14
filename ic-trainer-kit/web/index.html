@@ -671,6 +671,7 @@
   <script>
     const INPUT_PIN_MAP = [2, 3, 4, 5, 6, 7, 8, 9, 10, 12];
     const PULSE_DURATION_US = 200;
+    const encoder = new TextEncoder();
     const state = {
       port: null,
       reader: null,
@@ -725,7 +726,7 @@
 
           const nextValue = state.inputs[index] === 1 ? 0 : 1;
           applyInputState(index, nextValue);
-          await sendCommand(`TOGGLE:${index}`);
+          await send(`TOGGLE:${index}`);
         });
 
         const track = document.createElement("div");
@@ -786,7 +787,7 @@
         }
 
         flashMomentaryFeedback(button, led);
-        await sendCommand(command);
+        await send(command);
       });
 
       const led = document.createElement("div");
@@ -862,16 +863,16 @@
       refs.messageBar.style.color = isError ? "#ff8f8f" : "var(--accent)";
     }
 
-    async function sendCommand(command) {
+    async function send(command) {
       if (!state.writer) {
         setMessage("Serial writer is unavailable.", true);
         return;
       }
 
       try {
-        await state.writer.write(`${command}\n`);
+        await state.writer.write(encoder.encode(`${command}\n`));
       } catch (error) {
-        console.error(error);
+        console.error("Serial write failed:", error);
         setMessage(`Write failed: ${error.message}`, true);
         await disconnectSerial();
       }
@@ -1052,7 +1053,7 @@
         state.clockIntervalMs = Number(refs.clockSlider.value);
         syncClockIntervalLabel();
         if (ensureConnected()) {
-          await sendCommand(`CLK:${state.clockIntervalMs}`);
+          await send(`CLK:${state.clockIntervalMs}`);
         }
       });
 
@@ -1062,8 +1063,8 @@
         }
 
         state.clockIntervalMs = Number(refs.clockSlider.value);
-        await sendCommand(`CLK:${state.clockIntervalMs}`);
-        await sendCommand("CLK_START");
+        await send(`CLK:${state.clockIntervalMs}`);
+        await send("CLK_START");
       });
 
       refs.clockStopButton.addEventListener("click", async () => {
@@ -1071,7 +1072,7 @@
           return;
         }
 
-        await sendCommand("CLK_STOP");
+        await send("CLK_STOP");
       });
 
       if ("serial" in navigator) {
